@@ -209,12 +209,28 @@ proc WindowProc uses rbx rsi rdi r12, hwnd,wmsg,wparam,lparam
         shr     eax,16
         movzx   ebx,ax
         invoke  MoveWindow,[hlv],0,0,r12,rbx,TRUE
+        ; coming back from the taskbar: refresh right now instead of showing
+        ; numbers from before you left. cpu % comes out as the average over
+        ; the whole time we were down there, which is the honest answer anyway
+        mov     eax,[iconic]
+        xor     ecx,ecx
+        cmp     [wparam],SIZE_MINIMIZED
+        sete    cl
+        mov     [iconic],ecx
+        test    eax,eax
+        jz      @f
+        test    ecx,ecx
+        jnz     @f
+        call    Refresh
+    @@:
         xor     eax,eax
         jmp     .finish
 
   .wmtimer:
         cmp     [busy],0                ; a dialog is up. don't yank the data out from under it
         jne     @f
+        cmp     [iconic],0              ; minimized. nobody's looking, so we don't do the work.
+        jne     @f                      ; zero cpu in the background. novel concept, apparently
         call    Refresh
     @@:
         xor     eax,eax

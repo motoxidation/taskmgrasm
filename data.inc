@@ -94,6 +94,7 @@ section '.bss' readable writeable
   dpi        dd ?
   elevated   dd ?
   busy       dd ?
+  iconic     dd ?
   ontop      dd ?
   pathlen    dd ?
   label pt
