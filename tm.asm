@@ -248,6 +248,18 @@ proc WindowProc uses rbx rsi rdi r12, hwnd,wmsg,wparam,lparam
         xor     eax,eax
         jmp     .finish
     @@:
+        cmp     eax,NM_CUSTOMDRAW
+        jne     @f
+        mov     rcx,rbx
+        call    OnCustomDraw
+        jmp     .finish
+    @@:
+        cmp     eax,LVN_ODFINDITEMW
+        jne     @f
+        mov     rcx,rbx
+        call    OnFind
+        jmp     .finish
+    @@:
         cmp     eax,LVN_KEYDOWN
         jne     @f
         movzx   ecx,word [rbx+24]
@@ -641,6 +653,104 @@ proc OnDispInfo uses rbx rsi rdi
   .plain:
         invoke  wsprintfW,rdi,_fmtU,r8
   .out:
+        ret
+endp
+
+; row colors. rcx = NMLVCUSTOMDRAW. new processes get mint green for a few
+; seconds so you can catch whatever just snuck in. busy ones go orange, hotter
+; the busier. you'd think a 60 meg task manager could manage this. it can't
+proc OnCustomDraw
+        mov     eax,[rcx+24]
+        cmp     eax,CDDS_PREPAINT
+        jne     @f
+        mov     eax,CDRF_NOTIFYITEMDRAW
+        ret
+    @@:
+        cmp     eax,CDDS_ITEMPREPAINT
+        jne     .default
+        mov     rax,[rcx+56]
+        cmp     eax,[count]
+        jae     .default
+        mov     eax,eax
+        mov     eax,[idx+rax*4]
+        imul    rax,rax,RECSZ
+        add     rax,[cur]
+        cmp     qword [rax+R_AGE],3
+        jae     .heat
+        mov     dword [rcx+84],0C8F0C8h ; mint. colorref is BGR because of course it is
+        jmp     .colored
+  .heat:
+        cmp     qword [rax+R_PID],0     ; the idle process is "busy" being idle. not hot
+        je      .default
+        mov     r8,[rax+R_CPU]
+        cmp     r8,10                   ; under 1% isn't worth a crayon
+        jb      .default
+        cmp     r8,300
+        jbe     @f
+        mov     r8d,300                 ; 30% and up is full orange. it's on fire, we get it
+    @@:
+        mov     r9d,300
+        mov     eax,r8d
+        imul    eax,eax,90
+        xor     edx,edx
+        div     r9d
+        mov     r10d,255
+        sub     r10d,eax                ; green fades a little
+        mov     eax,r8d
+        imul    eax,eax,200
+        xor     edx,edx
+        div     r9d
+        mov     r11d,255
+        sub     r11d,eax                ; blue fades a lot. white to orange
+        shl     r11d,16
+        shl     r10d,8
+        or      r11d,r10d
+        or      r11d,0FFh
+        mov     [rcx+84],r11d
+  .colored:
+        mov     eax,CDRF_NEWFONT
+        ret
+  .default:
+        xor     eax,eax
+        ret
+endp
+
+; type a name and the list jumps to it. the listview does the typing part,
+; we just have to answer "where's the row starting with this". rcx = NMLVFINDITEMW
+proc OnFind uses rbx rsi rdi r12 r13
+        mov     rbx,rcx
+        test    dword [rbx+32],LVFI_STRING+LVFI_PARTIAL
+        jz      .none
+        mov     rsi,[rbx+40]
+        movsxd  r13,dword [rbx+24]      ; where to start looking
+        invoke  lstrlenW,rsi
+        mov     r12,rax
+        test    r12,r12
+        jz      .none
+        xor     edi,edi
+  .next:
+        cmp     edi,[count]
+        jae     .none
+        mov     eax,r13d
+        add     eax,edi
+        xor     edx,edx
+        div     [count]                 ; wrap around the end. the listview expects it
+        mov     ebx,edx
+        mov     eax,[idx+rbx*4]
+        imul    rax,rax,RECSZ
+        add     rax,[cur]
+        cmp     [rax+R_LEN],r12
+        jb      .skip
+        invoke  CompareStringOrdinal,qword [rax+R_NAME],r12,rsi,r12,TRUE
+        cmp     eax,2
+        jne     .skip
+        mov     eax,ebx
+        ret
+  .skip:
+        inc     edi
+        jmp     .next
+  .none:
+        mov     rax,-1
         ret
 endp
 
@@ -1203,6 +1313,7 @@ section '.idata' import data readable writeable
          GetSystemTimes,'GetSystemTimes',\
          GlobalMemoryStatusEx,'GlobalMemoryStatusEx',\
          CompareStringOrdinal,'CompareStringOrdinal',\
+         lstrlenW,'lstrlenW',\
          lstrcpynW,'lstrcpynW'
 
   import user32,\
