@@ -1,5 +1,8 @@
 ; data.inc - strings, buffers, imports, manifest. no code. just stuff
 
+; one section for all of it. every section gets padded to 512 bytes on disk,
+; so five of them was a kilobyte and a half of nothing. imports and the manifest
+; live in here too, and the zero-filled buffers go last so they cost 0 bytes
 section '.data' data readable writeable
 
   _class    du 'tm',0
@@ -59,67 +62,9 @@ section '.data' data readable writeable
   cur       dq recsA
   prev      dq recsB
   snapsize  dq 80000h           ; 512k to start. grows if your machine is a zoo
-  label memst
-            dd 64
-            rb 60
-  label ncm
-            dd 504
-            rb 500
 
-section '.bss' readable writeable
 
-  hwndMain   dq ?
-  hlv        dq ?
-  hfont      dq ?
-  snapbuf    dq ?
-  lastTotal  dq ?
-  lastIdle   dq ?
-  dTotal     dq ?
-  sysCpu     dq ?
-  totThreads dq ?
-  selPid     dq ?
-  t_cpuI     dq ?
-  t_cpuF     dq ?
-  t_usedI    dq ?
-  t_usedF    dq ?
-  t_totI     dq ?
-  t_totF     dq ?
-  t_procs    dq ?
-  t_ms       dq ?
-  t_pause    dq ?
-  t_admin    dq ?
-  htoken     dq ?
-  hmenu      dq ?
-  hpri       dq ?
-  dpi        dd ?
-  elevated   dd ?
-  busy       dd ?
-  iconic     dd ?
-  ontop      dd ?
-  pathlen    dd ?
-  label pt
-             rb 8
-  count      dd ?
-  prevCount  dd ?
-  align 8
-  msg        MSG
-  label lvc
-             rb 64
-  label lvi
-             rb 88
-  label hdi
-             rb 72
-  titlebuf   rb 512
-  namebuf    rw 260
-  msgbuf     rw 1024
-  pathbuf    rw 1024
-  argbuf     rw 1100
-  idx        rd MAXP
-  kmark      rb MAXP
-  recsA      rb MAXP*RECSZ
-  recsB      rb MAXP*RECSZ
-
-section '.idata' import data readable writeable
+  data import
 
   library kernel32,'KERNEL32.DLL',\
           user32,'USER32.DLL',\
@@ -195,9 +140,11 @@ section '.idata' import data readable writeable
   import ntdll,\
          NtQuerySystemInformation,'NtQuerySystemInformation'
 
+  end data
+
 ; a manifest, so we get the common controls from this century and windows
 ; stops blurring us on high dpi screens like it's doing us a favor
-section '.rsrc' resource data readable
+  data resource
 
   directory RT_MANIFEST,manifests
   resource manifests,1,LANG_NEUTRAL,manifest
@@ -210,3 +157,61 @@ section '.rsrc' resource data readable
     db '<dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>'
     db '</windowsSettings></application></assembly>'
   endres
+  end data
+
+; everything below is uninitialized. it exists in memory, not in the file
+  hwndMain   dq ?
+  hlv        dq ?
+  hfont      dq ?
+  snapbuf    dq ?
+  lastTotal  dq ?
+  lastIdle   dq ?
+  dTotal     dq ?
+  sysCpu     dq ?
+  totThreads dq ?
+  selPid     dq ?
+  t_cpuI     dq ?
+  t_cpuF     dq ?
+  t_usedI    dq ?
+  t_usedF    dq ?
+  t_totI     dq ?
+  t_totF     dq ?
+  t_procs    dq ?
+  t_ms       dq ?
+  t_pause    dq ?
+  t_admin    dq ?
+  htoken     dq ?
+  hmenu      dq ?
+  hpri       dq ?
+  dpi        dd ?
+  elevated   dd ?
+  busy       dd ?
+  iconic     dd ?
+  ontop      dd ?
+  pathlen    dd ?
+  label pt
+             rb 8
+  count      dd ?
+  prevCount  dd ?
+  align 8
+  msg        MSG
+  label memst
+             rb 64
+  label ncm
+             rb 504
+  label lvc
+             rb 64
+  label lvi
+             rb 88
+  label hdi
+             rb 72
+  titlebuf   rb 512
+  namebuf    rw 260
+  msgbuf     rw 1024
+  pathbuf    rw 1024
+  argbuf     rw 1100
+  idx        rd MAXP
+  kmark      rb MAXP
+  recsA      rb MAXP*RECSZ
+  recsB      rb MAXP*RECSZ
+

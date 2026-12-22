@@ -81,6 +81,7 @@ start:
 
         ; borrow the font windows uses for message boxes. the listview default is
         ; the bold 1993 system font and nobody deserves that
+        mov     dword [ncm],504         ; cbSize, set here so the buffer costs 0 bytes on disk
         invoke  SystemParametersInfoW,SPI_GETNONCLIENTMETRICS,504,ncm,0
         invoke  CreateFontIndirectW,ncm+408
         mov     [hfont],rax

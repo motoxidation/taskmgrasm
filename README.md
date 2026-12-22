@@ -1,6 +1,6 @@
 # tm
 
-A Windows task manager in x64 assembly. The exe is **13 KB**.
+A Windows task manager in x64 assembly. The exe is **12.5 KB**.
 It has no runtime and no installer, and it depends on nothing that doesn't already ship with Windows.
 
 ## What it does
@@ -58,6 +58,7 @@ On Windows 11 with about 280 processes running:
 
 | | |
 |---|---|
-| tm.exe on disk | 13,312 bytes |
+| tm.exe on disk | 12,800 bytes |
 | Private memory | about 3 MB, mostly the snapshot buffer |
+| CPU | about 14 ms per refresh while visible. 0 while minimized |
 | Working set | about 13 MB, mostly shared Windows DLLs that every app with a window loads |

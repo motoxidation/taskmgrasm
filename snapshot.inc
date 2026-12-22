@@ -167,6 +167,7 @@ endp
 
 ; the title bar is our status bar. a whole extra control? in this economy?
 proc UpdateTitle uses rbx
+        mov     dword [memst],64
         invoke  GlobalMemoryStatusEx,memst
         mov     rax,[sysCpu]
         xor     edx,edx
