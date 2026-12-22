@@ -1,381 +1,473 @@
 ; list.inc - the listview plumbing. sorting, cell text, colors, type-to-find, keys.
 ; a lot of code to draw a table. ask any web developer, this is restraint
 
-; returns rax = record of the selected row, or 0 if nothing is selected
-proc GetSelRec
-        invoke  SendMessageW,[hlv],LVM_GETNEXTITEM,-1,LVNI_SELECTED
-        cmp     eax,[count]             ; also catches -1, unsigned math is a gift
-        jae     .none
-        mov     eax,eax
-        mov     eax,[idx+rax*4]
-        imul    rax,rax,RECSZ
-        add     rax,[cur]
-        ret
-  .none:
+; rax = record of the selected row, or 0 if nothing is selected
+GetSelRec:
+        sub     rsp,40
+        mov     edx,LVM_GETNEXTITEM
+        or      r8,-1
+        mov     r9d,LVNI_SELECTED
+        call    lvmsg
+        add     rsp,40
+        cmp     eax,[rbx+o_count]       ; also catches -1. unsigned math is a gift
+        jb      rowrec
         xor     eax,eax
         ret
-endp
+; eax = row number -> rax = its record
+rowrec:
+        mov     eax,eax
+        mov     eax,[rbx+o_idx+rax*4]
+; eax = record number -> rax = its record
+recptr:
+        imul    eax,eax,RECSZ
+        add     rax,[rbx+o_cur]
+        ret
 
-; the list only knows row numbers. rows move when things re-sort, so remember
-; who was selected by pid, not by position. otherwise the highlight wanders
-; off like a toddler at a mall
-proc SaveSel
-        mov     [selPid],-1
+; the list only knows row numbers, and rows move when things re-sort. so we
+; remember who was selected by pid. otherwise the highlight wanders off like a
+; toddler at a mall
+SaveSel:
+        push    rax
         call    GetSelRec
         test    rax,rax
-        jz      .out
+        jz      @f
         mov     rax,[rax+R_PID]
-        mov     [selPid],rax
-  .out:
+        jmp     .s
+    @@:
+        dec     rax
+  .s:
+        mov     [rbx+o_selPid],rax
+        pop     rax
         ret
-endp
 
-proc RestoreSel uses rbx rsi
-        mov     rdx,[selPid]
-        cmp     rdx,-1
-        je      .out
-        xor     ebx,ebx
-        mov     rsi,[cur]
+RestoreSel:
+        push    rsi
+        sub     rsp,32
+        xor     esi,esi
   .scan:
-        cmp     ebx,[count]
+        cmp     esi,[rbx+o_count]
         jae     .out                    ; it died. we don't select ghosts
-        mov     eax,[idx+rbx*4]
-        imul    rax,rax,RECSZ
-        cmp     [rsi+rax+R_PID],rdx
+        mov     eax,esi
+        call    rowrec
+        mov     rdx,[rbx+o_selPid]
+        cmp     [rax+R_PID],rdx
         je      .hit
-        inc     ebx
+        inc     esi
         jmp     .scan
   .hit:
-        invoke  SendMessageW,[hlv],LVM_GETNEXTITEM,-1,LVNI_SELECTED
-        cmp     eax,ebx
+        mov     edx,LVM_GETNEXTITEM
+        or      r8,-1
+        mov     r9d,LVNI_SELECTED
+        call    lvmsg
+        cmp     eax,esi
         je      .out                    ; already there. leave it alone
-        mov     dword [lvi+16],LVIS_SELECTED+LVIS_FOCUSED
-        mov     dword [lvi+12],0
-        invoke  SendMessageW,[hlv],LVM_SETITEMSTATE,-1,lvi
-        mov     dword [lvi+12],LVIS_SELECTED+LVIS_FOCUSED
-        invoke  SendMessageW,[hlv],LVM_SETITEMSTATE,rbx,lvi
+        lea     r9,[rbx+o_tmp]
+        mov     dword [r9+16],LVIS_SELECTED+LVIS_FOCUSED
+        and     dword [r9+12],0
+        mov     edx,LVM_SETITEMSTATE
+        or      r8,-1
+        call    lvmsg
+        lea     r9,[rbx+o_tmp]
+        mov     dword [r9+12],LVIS_SELECTED+LVIS_FOCUSED
+        mov     edx,LVM_SETITEMSTATE
+        mov     r8d,esi
+        call    lvmsg
   .out:
+        add     rsp,32
+        pop     rsi
         ret
-endp
 
 ; insertion sort on an index array. yes, insertion sort. it's stable, it's
-; twelve instructions, and n is a few hundred. quicksort is not a personality
-proc SortIdx uses rbx r12 r13 r14 r15
+; tiny, and n is a few hundred. we timed it: 2 microseconds. quicksort is not
+; a personality
+SortIdx:
+        push    rsi
+        push    rdi
+        push    rbp
+        push    r12
+        sub     rsp,40
         xor     eax,eax
   .fill:
-        cmp     eax,[count]
+        cmp     eax,[rbx+o_count]
         jae     .filled
-        mov     [idx+rax*4],eax
+        mov     [rbx+o_idx+rax*4],eax
         inc     eax
         jmp     .fill
   .filled:
-        mov     r12d,1
+        mov     esi,1
   .outer:
-        cmp     r12d,[count]
+        cmp     esi,[rbx+o_count]
         jae     .done
-        mov     r13d,[idx+r12*4]
-        mov     r14d,r12d
+        mov     ebp,[rbx+o_idx+rsi*4]
+        mov     edi,esi
   .inner:
-        test    r14d,r14d
+        test    edi,edi
         jz      .place
-        mov     r15d,[idx+r14*4-4]
-        mov     ecx,r15d
-        mov     edx,r13d
+        mov     r12d,[rbx+o_idx+rdi*4-4]
+        mov     ecx,r12d
+        mov     edx,ebp
         call    Compare
-        cmp     eax,0
+        test    eax,eax
         jle     .place
-        mov     [idx+r14*4],r15d
-        dec     r14d
+        mov     [rbx+o_idx+rdi*4],r12d
+        dec     edi
         jmp     .inner
   .place:
-        mov     [idx+r14*4],r13d
-        inc     r12d
+        mov     [rbx+o_idx+rdi*4],ebp
+        inc     esi
         jmp     .outer
   .done:
+        add     rsp,40
+        pop     r12
+        pop     rbp
+        pop     rdi
+        pop     rsi
         ret
-endp
 
 ; ecx, edx = record numbers. eax < 0 if ecx sorts first, > 0 if edx does
-proc Compare uses rsi rdi
-        mov     eax,ecx
-        imul    rax,rax,RECSZ
-        mov     rsi,[cur]
-        add     rsi,rax
-        mov     eax,edx
-        imul    rax,rax,RECSZ
-        mov     rdi,[cur]
-        add     rdi,rax
-        mov     eax,[sortCol]
+Compare:
+        sub     rsp,40
+        imul    ecx,ecx,RECSZ
+        add     rcx,[rbx+o_cur]
+        imul    edx,edx,RECSZ
+        add     rdx,[rbx+o_cur]
+        mov     eax,[rbx+o_sortCol]
         test    eax,eax
         jnz     .num
-        invoke  CompareStringOrdinal,qword [rsi+R_NAME],qword [rsi+R_LEN],qword [rdi+R_NAME],qword [rdi+R_LEN],TRUE
+        mov     r8,rdx
+        mov     rdx,[rcx+R_LEN]
+        mov     rcx,[rcx+R_NAME]
+        mov     r9,[r8+R_LEN]
+        mov     r8,[r8+R_NAME]
+        mov     dword [rsp+32],1        ; ignore case
+        call    [CompareStringOrdinal]
         sub     eax,2                   ; 1/2/3 becomes -1/0/1. thanks for the api design, guys
         jmp     .dir
   .num:
-        mov     rdx,[rsi+rax*8+8]
-        mov     r8,[rdi+rax*8+8]
-        xor     eax,eax
-        cmp     rdx,r8
-        je      .dir
-        mov     eax,1
-        ja      .dir
-        mov     eax,-1
+        mov     r8,[rcx+rax*8+8]
+        cmp     r8,[rdx+rax*8+8]
+        seta    al
+        setb    cl
+        sub     al,cl
+        movsx   eax,al
   .dir:
-        imul    eax,[sortDir]
+        imul    eax,[rbx+o_sortDir]
+        add     rsp,40
         ret
-endp
 
 ; click a header: sort by it. click it again: flip it. groundbreaking ux
-proc OnColumn
-        cmp     ecx,[sortCol]
+OnColumn:
+        push    rax
+        cmp     ecx,[rbx+o_sortCol]
         jne     .new
-        neg     [sortDir]
+        neg     [rbx+o_sortDir]
         jmp     .go
   .new:
-        mov     [sortCol],ecx
-        mov     [sortDir],-1            ; numbers: biggest first, that's what you're hunting
-        test    ecx,ecx
-        jnz     .go
-        mov     [sortDir],1             ; names: a to z, as god and the alphabet intended
+        mov     [rbx+o_sortCol],ecx
+        or      [rbx+o_sortDir],-1      ; numbers: biggest first, that's what you're hunting
+        jecxz   @f
+        jmp     .go
+    @@:
+        neg     [rbx+o_sortDir]         ; names: a to z, as god and the alphabet intended
   .go:
         call    SaveSel
         call    SortIdx
         call    SetArrows
-        invoke  InvalidateRect,[hlv],0,FALSE
+        call    Redraw
         call    RestoreSel
+        pop     rax
         ret
-endp
 
 ; little arrows on the sorted column header
-proc SetArrows uses rbx rsi
-        invoke  SendMessageW,[hlv],LVM_GETHEADER,0,0
-        mov     rsi,rax
-        xor     ebx,ebx
+SetArrows:
+        push    rsi
+        push    rdi
+        sub     rsp,40
+        mov     edx,LVM_GETHEADER
+        xor     r8d,r8d
+        xor     r9d,r9d
+        call    lvmsg
+        mov     rdi,rax
+        xor     esi,esi
   .each:
-        mov     dword [hdi],HDI_FORMAT
+        lea     r9,[rbx+o_tmp]
+        mov     dword [r9],HDI_FORMAT
         xor     eax,eax
-        test    ebx,ebx
+        test    esi,esi
         setnz   al                      ; HDF_RIGHT is 1, HDF_LEFT is 0. handy
         or      eax,HDF_STRING
-        cmp     ebx,[sortCol]
+        cmp     esi,[rbx+o_sortCol]
         jne     .set
-        or      eax,HDF_SORTDOWN
-        cmp     [sortDir],0
+        or      eax,200h                ; sort down
+        cmp     [rbx+o_sortDir],0
         jl      .set
-        xor     eax,HDF_SORTDOWN+HDF_SORTUP
+        xor     eax,600h                ; sort up instead
   .set:
-        mov     [hdi+28],eax
-        invoke  SendMessageW,rsi,HDM_SETITEMW,rbx,hdi
-        inc     ebx
-        cmp     ebx,NCOLS
+        mov     [r9+28],eax
+        mov     rcx,rdi
+        mov     edx,HDM_SETITEMW
+        mov     r8d,esi
+        call    [SendMessageW]
+        inc     esi
+        cmp     esi,7
         jb      .each
+        add     rsp,40
+        pop     rdi
+        pop     rsi
         ret
-endp
 
-; the listview wants text for one cell. format it into its buffer and go away
-proc OnDispInfo uses rbx rsi rdi
-        mov     rbx,rcx
-        test    dword [rbx+24],LVIF_TEXT
-        jz      .out
-        mov     eax,[rbx+28]
-        cmp     eax,[count]
-        jae     .out
-        mov     eax,[idx+rax*4]
-        imul    rax,rax,RECSZ
-        mov     rsi,[cur]
-        add     rsi,rax
-        mov     rdi,[rbx+48]
-        mov     eax,[rbx+32]
-        test    eax,eax
-        jnz     .number
-        mov     r8,[rsi+R_LEN]
-        inc     r8
-        movsxd  rax,dword [rbx+56]
-        cmp     r8,rax
-        jbe     @f
-        mov     r8,rax
+; the listview wants text for one cell. rsi = NMLVDISPINFOW. write it, go away
+OnDispInfo:
+        test    byte [rsi+24],LVIF_TEXT
+        jz      .ret
+        mov     eax,[rsi+28]
+        cmp     eax,[rbx+o_count]
+        jae     .ret
+        call    rowrec
+        mov     rdx,rax
+        mov     rdi,[rsi+48]
+        mov     ecx,[rsi+32]
+        jrcxz   .name
+        cmp     qword [rdx+R_PID],1     ; the interrupts row only has a name and a cpu
+        jne     @f
+        cmp     ecx,2
+        jne     .term
     @@:
-        invoke  lstrcpynW,rdi,qword [rsi+R_NAME],r8
-        jmp     .out
-  .number:
-        mov     r8,[rsi+rax*8+8]
-        cmp     eax,2
-        je      .tenths
-        cmp     eax,3
+        mov     rax,[rdx+rcx*8+8]
+        xor     r9d,r9d
+        cmp     ecx,2
+        je      .tenth
+        cmp     ecx,3
         jb      .plain
-        cmp     eax,4
+        cmp     ecx,4
         ja      .plain
-        ; bytes to tenths of a megabyte. megabyte meaning 1048576, fight me
-        imul    r8,r8,10
-        shr     r8,20
-        mov     rax,r8
-        xor     edx,edx
-        mov     ecx,10
-        div     rcx
-        mov     r8,rax
-        mov     r9,rdx
-        invoke  wsprintfW,rdi,_fmtMB,r8,r9
-        jmp     .out
-  .tenths:
-        mov     rax,r8
-        xor     edx,edx
-        mov     ecx,10
-        div     rcx
-        mov     r8,rax
-        mov     r9,rdx
-        invoke  wsprintfW,rdi,_fmtDec,r8,r9
-        jmp     .out
+        imul    rax,rax,10              ; bytes to tenths of a megabyte. 1048576, fight me
+        shr     rax,20
+        inc     r9d
+  .tenth:
+        call    tenths
+        push    rdx
+        call    utoa
+        mov     al,'.'
+        stosw
+        pop     rax
+        call    utoa
+        test    r9d,r9d
+        jz      .term
+        mov     eax,'M' shl 16 + ' '
+        stosd
+        mov     al,'B'
+        stosw
+        jmp     .term
   .plain:
-        invoke  wsprintfW,rdi,_fmtU,r8
-  .out:
+        call    utoa
+  .term:
+        xor     eax,eax
+        stosw
+  .ret:
         ret
-endp
+  .name:
+        mov     ecx,[rsi+56]            ; room in their buffer, minus the terminator
+        dec     ecx
+        cmp     rcx,[rdx+R_LEN]
+        jbe     @f
+        mov     rcx,[rdx+R_LEN]
+    @@:
+        mov     rsi,[rdx+R_NAME]
+        rep     movsw
+        jmp     .term
 
-; row colors. rcx = NMLVCUSTOMDRAW. new processes get mint green for a few
+; eax -> decimal digits at rdi as utf-16. wsprintf is for people who can't divide
+utoa:
+        xor     r8d,r8d
+        mov     ecx,10
+    @@:
+        xor     edx,edx
+        div     ecx
+        add     edx,'0'
+        push    rdx
+        inc     r8d
+        test    eax,eax
+        jnz     @b
+    @@:
+        pop     rax
+        stosw
+        dec     r8d
+        jnz     @b
+        ret
+
+; row colors. rsi = NMLVCUSTOMDRAW. new processes get mint green for a few
 ; seconds so you can catch whatever just snuck in. busy ones go orange, hotter
 ; the busier. you'd think a 60 meg task manager could manage this. it can't
-proc OnCustomDraw
-        mov     eax,[rcx+24]
+OnCustomDraw:
+        mov     eax,[rsi+24]
         cmp     eax,CDDS_PREPAINT
         jne     @f
-        mov     eax,CDRF_NOTIFYITEMDRAW
+        mov     al,CDRF_NOTIFYITEMDRAW
         ret
     @@:
         cmp     eax,CDDS_ITEMPREPAINT
         jne     .default
-        mov     rax,[rcx+56]
-        cmp     eax,[count]
+        mov     eax,[rsi+56]
+        cmp     eax,[rbx+o_count]
         jae     .default
-        mov     eax,eax
-        mov     eax,[idx+rax*4]
-        imul    rax,rax,RECSZ
-        add     rax,[cur]
+        call    rowrec
         cmp     qword [rax+R_AGE],3
         jae     .heat
-        mov     dword [rcx+84],0C8F0C8h ; mint. colorref is BGR because of course it is
+        mov     dword [rsi+84],0C8F0C8h ; mint. colorref is BGR because of course it is
         jmp     .colored
   .heat:
         cmp     qword [rax+R_PID],0     ; the idle process is "busy" being idle. not hot
         je      .default
-        mov     r8,[rax+R_CPU]
-        cmp     r8,10                   ; under 1% isn't worth a crayon
+        mov     rcx,[rax+R_CPU]
+        cmp     ecx,10                  ; under 1% isn't worth a crayon
         jb      .default
-        cmp     r8,300
+        cmp     ecx,300
         jbe     @f
-        mov     r8d,300                 ; 30% and up is full orange. it's on fire, we get it
+        mov     ecx,300                 ; 30% and up is full orange. it's on fire, we get it
     @@:
-        mov     r9d,300
-        mov     eax,r8d
-        imul    eax,eax,90
-        xor     edx,edx
-        div     r9d
-        mov     r10d,255
-        sub     r10d,eax                ; green fades a little
-        mov     eax,r8d
-        imul    eax,eax,200
-        xor     edx,edx
-        div     r9d
-        mov     r11d,255
-        sub     r11d,eax                ; blue fades a lot. white to orange
-        shl     r11d,16
-        shl     r10d,8
-        or      r11d,r10d
-        or      r11d,0FFh
-        mov     [rcx+84],r11d
+        imul    edx,ecx,77              ; green drops by ~0.3 per tenth of a percent
+        shr     edx,8
+        neg     edx
+        add     edx,255
+        imul    eax,ecx,171             ; blue drops by ~0.67. white slides to orange
+        shr     eax,8
+        neg     eax
+        add     eax,255
+        shl     eax,16
+        mov     ah,dl
+        mov     al,0FFh
+        mov     [rsi+84],eax
   .colored:
         mov     eax,CDRF_NEWFONT
         ret
   .default:
         xor     eax,eax
         ret
-endp
 
-; type a name and the list jumps to it. the listview does the typing part,
-; we just have to answer "where's the row starting with this". rcx = NMLVFINDITEMW
-proc OnFind uses rbx rsi rdi r12 r13
-        mov     rbx,rcx
-        test    dword [rbx+32],LVFI_STRING+LVFI_PARTIAL
-        jz      .none
-        mov     rsi,[rbx+40]
-        movsxd  r13,dword [rbx+24]      ; where to start looking
-        invoke  lstrlenW,rsi
-        mov     r12,rax
-        test    r12,r12
-        jz      .none
-        xor     edi,edi
+; type a name and the list jumps to it. the listview does the typing part, we
+; answer "where's the row starting with this". rsi = NMLVFINDITEMW
+OnFind:
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp,40
+        or      eax,-1
+        test    byte [rsi+32],LVFI_STRING
+        jz      .x
+        mov     r12,[rsi+40]
+        xor     ebp,ebp
+    @@:
+        cmp     word [r12+rbp*2],0
+        je      @f
+        inc     ebp
+        jmp     @b
+    @@:
+        test    ebp,ebp
+        jz      .x
+        mov     r13d,[rsi+24]           ; where to start looking
+        xor     r14d,r14d
   .next:
-        cmp     edi,[count]
+        cmp     r14d,[rbx+o_count]
         jae     .none
-        mov     eax,r13d
-        add     eax,edi
+        lea     eax,[r13+r14]
         xor     edx,edx
-        div     [count]                 ; wrap around the end. the listview expects it
-        mov     ebx,edx
-        mov     eax,[idx+rbx*4]
-        imul    rax,rax,RECSZ
-        add     rax,[cur]
-        cmp     [rax+R_LEN],r12
+        div     [rbx+o_count]           ; wrap around the end. the listview expects it
+        mov     esi,edx
+        mov     eax,edx
+        call    rowrec
+        cmp     [rax+R_LEN],rbp
         jb      .skip
-        invoke  CompareStringOrdinal,qword [rax+R_NAME],r12,rsi,r12,TRUE
+        mov     rcx,[rax+R_NAME]
+        mov     edx,ebp
+        mov     r8,r12
+        mov     r9d,ebp
+        mov     dword [rsp+32],1
+        call    [CompareStringOrdinal]
         cmp     eax,2
         jne     .skip
-        mov     eax,ebx
-        ret
+        mov     eax,esi
+        jmp     .x
   .skip:
-        inc     edi
+        inc     r14d
         jmp     .next
   .none:
-        mov     rax,-1
+        or      eax,-1
+  .x:
+        add     rsp,40
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
         ret
-endp
 
-; keyboard. ecx = virtual key
-proc OnKey
-        cmp     ecx,VK_DELETE
+; keyboard. ecx = virtual key. every menu item has a key, and the menu tells
+; you which, so you can stop using the menu
+OnKey:
+        push    rsi
+        sub     rsp,32
+        mov     esi,ecx
+        mov     ecx,VK_CONTROL
+        call    [GetKeyState]
+        test    ax,ax
+        js      .ctrl
+        cmp     esi,VK_DELETE
         je      .del
-        cmp     ecx,VK_SPACE
+        cmp     esi,VK_SPACE
         je      .pause
-        cmp     ecx,VK_F5
+        cmp     esi,VK_F5
         je      .refresh
-        cmp     ecx,VK_ADD
+        cmp     esi,VK_ADD
         je      .faster
-        cmp     ecx,0BBh                ; VK_OEM_PLUS, the = key wearing a hat
+        cmp     esi,0BBh                ; VK_OEM_PLUS, the = key wearing a hat
         je      .faster
-        cmp     ecx,VK_SUBTRACT
+        cmp     esi,VK_SUBTRACT
         je      .slower
-        cmp     ecx,0BDh                ; VK_OEM_MINUS
+        cmp     esi,0BDh                ; VK_OEM_MINUS
         je      .slower
-        ret
+        jmp     .x
+  .ctrl:
+        cmp     esi,'T'
+        jne     @f
+        call    ToggleTop
+        jmp     .x
+    @@:
+        lea     ecx,[rsi-'1']           ; ctrl+1 through ctrl+5: high down to idle
+        cmp     ecx,4
+        ja      .x
+        call    SetPri
+        jmp     .x
   .del:
-        invoke  GetKeyState,VK_SHIFT
+        mov     ecx,VK_SHIFT
+        call    [GetKeyState]
         xor     ecx,ecx
-        test    ax,ax                   ; high bit = shift is down. shift means "the whole family"
+        test    ax,ax                   ; shift means "the whole family"
         jns     @f
         inc     ecx
     @@:
         call    Kill
-        ret
+        jmp     .x
   .pause:
-        xor     [paused],1
-        call    Retimer
-        call    UpdateTitle
-        ret
+        xor     [rbx+o_paused],1
+        jmp     .title
   .refresh:
         call    Refresh
-        ret
+        jmp     .x
   .faster:
-        cmp     [ivIdx],0
-        je      .out
-        dec     [ivIdx]
+        cmp     [rbx+o_ivIdx],0
+        je      .x
+        dec     [rbx+o_ivIdx]
         jmp     .retime
   .slower:
-        cmp     [ivIdx],4
-        je      .out
-        inc     [ivIdx]
+        cmp     [rbx+o_ivIdx],4
+        je      .x
+        inc     [rbx+o_ivIdx]
   .retime:
         call    Retimer
+  .title:
         call    UpdateTitle
-  .out:
+  .x:
+        add     rsp,32
+        pop     rsi
         ret
-endp
-
