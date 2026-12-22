@@ -37,6 +37,15 @@ PID 0 and 4 are the kernel, so it won't even try.
 
 The build doesn't use a linker, CMake or Visual Studio.
 
+## Files
+| File | What's in it |
+|---|---|
+| `tm.asm` | entry point, window, message loop. Build this one; it includes the rest |
+| `snapshot.inc` | process snapshot, CPU math, title bar |
+| `list.inc` | sorting, cell text, row colors, type-to-find, keys |
+| `actions.inc` | end process and process tree, admin, right-click menu, priority |
+| `data.inc` | strings, buffers, imports, manifest |
+
 ## How it stays small
 - **One system call for everything.** `NtQuerySystemInformation` returns every process in one call, so tm never opens processes one at a time.
 - **CPU % by subtraction.** It's the difference in CPU time between two snapshots.
