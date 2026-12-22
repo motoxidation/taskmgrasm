@@ -36,6 +36,9 @@ HDF_SORTDOWN        = 200h
 RT_MANIFEST         = 24
 TOKEN_ADJUSTPRIV    = 20h
 LVM_GETHEADER       = 101Fh
+PROCESS_TERM        = 1
+PROCESS_SETINFO     = 200h
+PROCESS_QUERY_LIMITED = 1000h
 
 section '.text' code readable executable
 
@@ -44,6 +47,25 @@ start:
 
         invoke  GetModuleHandleW,0
         mov     [wc.hInstance],rax
+
+        ; ask windows for SeDebugPrivilege. it only says yes if we're elevated, which
+        ; makes it a free "are we admin" check. no manifest begging, no uac popup
+        ; on launch. if windows says no, we're a peasant and we carry on anyway
+        invoke  GetCurrentProcess
+        invoke  OpenProcessToken,rax,TOKEN_ADJUSTPRIV,htoken
+        test    eax,eax
+        jz      .peasant
+        invoke  AdjustTokenPrivileges,[htoken],FALSE,tokpriv,0,0,0
+        mov     ebx,eax
+        invoke  GetLastError            ; it returns "success" and then sets an error. classic
+        test    ebx,ebx
+        jz      .closetok
+        test    eax,eax
+        jnz     .closetok
+        mov     [elevated],1
+  .closetok:
+        invoke  CloseHandle,[htoken]
+  .peasant:
 
         invoke  InitCommonControlsEx,icc
         invoke  VirtualAlloc,0,[snapsize],MEM_COMMIT+MEM_RESERVE,PAGE_READWRITE
@@ -110,6 +132,8 @@ proc WindowProc uses rbx rsi rdi r12, hwnd,wmsg,wparam,lparam
         je      .wmnotify
         cmp     edx,WM_SETFOCUS
         je      .wmsetfocus
+        cmp     edx,WM_CONTEXTMENU
+        je      .wmcontext
         cmp     edx,WM_DESTROY
         je      .wmdestroy
   .defwndproc:
@@ -144,6 +168,31 @@ proc WindowProc uses rbx rsi rdi r12, hwnd,wmsg,wparam,lparam
         inc     ebx
         cmp     ebx,NCOLS
         jb      .addcol
+
+        ; right-click menu. built once, kept forever, like menus used to be
+        invoke  CreatePopupMenu
+        mov     [hpri],rax
+        xor     ebx,ebx
+    .addpri:
+        lea     r8,[rbx+10]
+        mov     r9,[priname+rbx*8]
+        invoke  AppendMenuW,[hpri],MF_STRING,r8,r9
+        inc     ebx
+        cmp     ebx,5
+        jb      .addpri
+        invoke  CreatePopupMenu
+        mov     [hmenu],rax
+        invoke  AppendMenuW,[hmenu],MF_STRING,1,_mKill
+        invoke  AppendMenuW,[hmenu],MF_STRING,2,_mTree
+        invoke  AppendMenuW,[hmenu],MF_SEPARATOR,0,0
+        invoke  AppendMenuW,[hmenu],MF_STRING,3,_mOpen
+        invoke  AppendMenuW,[hmenu],MF_POPUP,[hpri],_mPri
+        invoke  AppendMenuW,[hmenu],MF_SEPARATOR,0,0
+        invoke  AppendMenuW,[hmenu],MF_STRING,4,_mTop
+        cmp     [elevated],0
+        jne     @f
+        invoke  AppendMenuW,[hmenu],MF_STRING,5,_mAdmin
+    @@:
         call    SetArrows
         call    Refresh
         call    Retimer
@@ -160,7 +209,20 @@ proc WindowProc uses rbx rsi rdi r12, hwnd,wmsg,wparam,lparam
         jmp     .finish
 
   .wmtimer:
+        cmp     [busy],0                ; a dialog is up. don't yank the data out from under it
+        jne     @f
         call    Refresh
+    @@:
+        xor     eax,eax
+        jmp     .finish
+
+  .wmcontext:
+        invoke  GetCursorPos,pt
+        mov     r8d,dword [pt]
+        mov     r9d,dword [pt+4]
+        invoke  TrackPopupMenu,[hmenu],TPM_RETURNCMD+TPM_RIGHTBUTTON,r8,r9,0,[hwnd],0
+        mov     ecx,eax
+        call    DoCommand
         xor     eax,eax
         jmp     .finish
 
@@ -584,6 +646,8 @@ endp
 
 ; keyboard. ecx = virtual key
 proc OnKey
+        cmp     ecx,VK_DELETE
+        je      .del
         cmp     ecx,VK_SPACE
         je      .pause
         cmp     ecx,VK_F5
@@ -596,6 +660,15 @@ proc OnKey
         je      .slower
         cmp     ecx,0BDh                ; VK_OEM_MINUS
         je      .slower
+        ret
+  .del:
+        invoke  GetKeyState,VK_SHIFT
+        xor     ecx,ecx
+        test    ax,ax                   ; high bit = shift is down. shift means "the whole family"
+        jns     @f
+        inc     ecx
+    @@:
+        call    Kill
         ret
   .pause:
         xor     [paused],1
@@ -659,10 +732,16 @@ proc UpdateTitle uses rbx
         lea     rax,[_paused]
     @@:
         mov     [t_pause],rax
+        lea     rax,[_empty]
+        cmp     [elevated],0
+        je      @f
+        lea     rax,[_admin]
+    @@:
+        mov     [t_admin],rax
         mov     eax,[count]
         mov     [t_procs],rax
         invoke  wsprintfW,titlebuf,_fmtTitle,[t_cpuI],[t_cpuF],[t_usedI],[t_usedF],\
-                [t_totI],[t_totF],[t_procs],[totThreads],[t_ms],[t_pause]
+                [t_totI],[t_totF],[t_procs],[totThreads],[t_ms],[t_pause],[t_admin]
         invoke  SetWindowTextW,[hwndMain],titlebuf
         ret
   .gb:  ; rax = bytes -> [rbx] = whole gb, [rbx+8] = tenths
@@ -675,6 +754,308 @@ proc UpdateTitle uses rbx
         mov     [rbx],rax
         mov     [rbx+8],rdx
         retn
+endp
+
+; right-click menu commands land here. ecx = menu id
+proc DoCommand
+        cmp     ecx,1
+        jne     @f
+        xor     ecx,ecx
+        call    Kill
+        ret
+    @@:
+        cmp     ecx,2
+        jne     @f
+        mov     ecx,1
+        call    Kill
+        ret
+    @@:
+        cmp     ecx,3
+        jne     @f
+        call    OpenLoc
+        ret
+    @@:
+        cmp     ecx,4
+        jne     @f
+        call    ToggleTop
+        ret
+    @@:
+        cmp     ecx,5
+        jne     @f
+        call    Relaunch
+        ret
+    @@:
+        sub     ecx,10
+        cmp     ecx,4
+        ja      .out                    ; menu cancelled, or something we never put there
+        call    SetPri
+  .out:
+        ret
+endp
+
+; end the selected process. ecx = 1 to also end everything it spawned
+proc Kill uses rbx rsi rdi r12 r13 r14 r15
+        mov     r12d,ecx
+        mov     [busy],1
+        call    GetSelRec
+        test    rax,rax
+        jz      .out
+        mov     rsi,rax
+        cmp     qword [rsi+R_PID],4
+        ja      .ok
+        invoke  MessageBoxW,[hwndMain],_msgNice,_class,MB_ICONINFORMATION
+        jmp     .out
+  .ok:
+        mov     r8,[rsi+R_LEN]
+        inc     r8
+        cmp     r8,260
+        jbe     @f
+        mov     r8d,260
+    @@:
+        invoke  lstrcpynW,namebuf,qword [rsi+R_NAME],r8
+        lea     rdx,[_fmtKill]
+        test    r12d,r12d
+        jz      @f
+        lea     rdx,[_fmtTree]
+    @@:
+        invoke  wsprintfW,msgbuf,rdx,namebuf,qword [rsi+R_PID]
+        invoke  MessageBoxW,[hwndMain],msgbuf,_class,MB_YESNO+MB_ICONWARNING+MB_DEFBUTTON2
+        cmp     eax,IDYES
+        jne     .out
+
+        ; mark the victim
+        lea     rdi,[kmark]
+        mov     ecx,MAXP
+        xor     eax,eax
+        rep     stosb
+        mov     rax,rsi
+        sub     rax,[cur]
+        xor     edx,edx
+        mov     ecx,RECSZ
+        div     rcx
+        mov     byte [kmark+rax],1
+        test    r12d,r12d
+        jz      .killall
+
+        ; tree mode: keep marking children of marked processes until nobody new
+        ; shows up. a few passes over a few hundred rows. your cpu won't notice
+  .pass:
+        xor     r13d,r13d
+        xor     ebx,ebx
+  .pi:
+        cmp     ebx,[count]
+        jae     .pend
+        cmp     byte [kmark+rbx],0
+        jne     .pnext
+        mov     eax,ebx
+        imul    rax,rax,RECSZ
+        mov     rdi,[cur]
+        add     rdi,rax
+        mov     r8,[rdi+R_PPID]
+        mov     r9,[rdi+R_CREATE]
+        xor     r14d,r14d
+  .pj:
+        cmp     r14d,[count]
+        jae     .pnext
+        cmp     byte [kmark+r14],0
+        je      .pjn
+        mov     eax,r14d
+        imul    rax,rax,RECSZ
+        add     rax,[cur]
+        cmp     [rax+R_PID],r8
+        jne     .pjn
+        cmp     [rax+R_CREATE],r9       ; a "parent" younger than its kid is a recycled pid.
+        ja      .pjn                    ; windows reuses them. we don't fall for it
+        mov     byte [kmark+rbx],1
+        mov     r13d,1
+        jmp     .pnext
+  .pjn:
+        inc     r14d
+        jmp     .pj
+  .pnext:
+        inc     ebx
+        jmp     .pi
+  .pend:
+        test    r13d,r13d
+        jnz     .pass
+
+  .killall:
+        xor     r15d,r15d               ; first error we hit, if any
+        invoke  GetCurrentProcessId
+        mov     r13d,eax
+        xor     ebx,ebx
+  .ki:
+        cmp     ebx,[count]
+        jae     .kdone
+        cmp     byte [kmark+rbx],0
+        je      .kn
+        mov     eax,ebx
+        imul    rax,rax,RECSZ
+        add     rax,[cur]
+        mov     rcx,[rax+R_PID]
+        cmp     rcx,r13                 ; not ourselves. we have some dignity
+        je      .kn
+        call    KillPid
+        test    eax,eax
+        jz      .kn
+        test    r15d,r15d
+        jnz     .kn
+        mov     r15d,eax
+  .kn:
+        inc     ebx
+        jmp     .ki
+  .kdone:
+        test    r15d,r15d
+        jz      @f
+        mov     ecx,r15d
+        call    Denied
+    @@:
+        mov     [busy],0
+        call    Refresh
+        ret
+  .out:
+        mov     [busy],0
+        ret
+endp
+
+; rcx = pid. eax = 0 if it's dead now, otherwise the windows error code
+proc KillPid uses rbx rsi
+        mov     r8,rcx
+        invoke  OpenProcess,PROCESS_TERM,FALSE,r8
+        test    rax,rax
+        jz      .err
+        mov     rbx,rax
+        invoke  TerminateProcess,rbx,1
+        test    eax,eax
+        jnz     .done
+        invoke  GetLastError
+        mov     esi,eax
+        invoke  CloseHandle,rbx
+        mov     eax,esi
+        ret
+  .done:
+        invoke  CloseHandle,rbx
+        xor     eax,eax
+        ret
+  .err:
+        invoke  GetLastError
+        ret
+endp
+
+; windows said no. ecx = error code. figure out what kind of no it was
+proc Denied
+        mov     [busy],1
+        cmp     ecx,87                  ; ERROR_INVALID_PARAMETER: it already died. saved us the trouble
+        je      .out
+        cmp     ecx,5                   ; ERROR_ACCESS_DENIED
+        jne     .other
+        cmp     [elevated],0
+        jne     .protected
+        invoke  MessageBoxW,[hwndMain],_msgElevate,_class,MB_YESNO+MB_ICONQUESTION
+        cmp     eax,IDYES
+        jne     .out
+        call    Relaunch
+        jmp     .out
+  .protected:
+        invoke  MessageBoxW,[hwndMain],_msgProt,_class,MB_ICONERROR
+        jmp     .out
+  .other:
+        mov     r8d,ecx
+        invoke  wsprintfW,msgbuf,_fmtErr,r8
+        invoke  MessageBoxW,[hwndMain],msgbuf,_class,MB_ICONERROR
+  .out:
+        mov     [busy],0
+        ret
+endp
+
+; start a second copy of ourselves, elevated, then bow out. uac does the asking
+proc Relaunch
+        invoke  GetModuleFileNameW,0,pathbuf,1024
+        invoke  ShellExecuteW,[hwndMain],_runas,pathbuf,0,0,SW_SHOWNORMAL
+        cmp     rax,32
+        jbe     .out                    ; they clicked no on uac. their call
+        invoke  DestroyWindow,[hwndMain]
+  .out:
+        ret
+endp
+
+; pop an explorer window with the exe already selected
+proc OpenLoc uses rbx rsi
+        call    GetSelRec
+        test    rax,rax
+        jz      .out
+        mov     r8,[rax+R_PID]
+        invoke  OpenProcess,PROCESS_QUERY_LIMITED,FALSE,r8
+        test    rax,rax
+        jz      .fail
+        mov     rbx,rax
+        mov     [pathlen],1024
+        invoke  QueryFullProcessImageNameW,rbx,0,pathbuf,pathlen
+        test    eax,eax
+        jnz     .gotpath
+        invoke  GetLastError
+        mov     esi,eax
+        invoke  CloseHandle,rbx
+        mov     ecx,esi
+        call    Denied
+        ret
+  .gotpath:
+        invoke  CloseHandle,rbx
+        invoke  wsprintfW,argbuf,_fmtSelect,pathbuf
+        invoke  ShellExecuteW,0,0,_explorer,argbuf,0,SW_SHOWNORMAL
+        ret
+  .fail:
+        invoke  GetLastError
+        mov     ecx,eax
+        call    Denied
+  .out:
+        ret
+endp
+
+; ecx = 0..4, high to idle. no realtime. you don't want realtime. trust me
+proc SetPri uses rbx rsi
+        mov     ecx,ecx
+        mov     esi,[priclass+rcx*4]
+        call    GetSelRec
+        test    rax,rax
+        jz      .out
+        mov     r8,[rax+R_PID]
+        invoke  OpenProcess,PROCESS_SETINFO,FALSE,r8
+        test    rax,rax
+        jz      .fail
+        mov     rbx,rax
+        invoke  SetPriorityClass,rbx,rsi
+        test    eax,eax
+        jnz     .ok
+        invoke  GetLastError
+        mov     esi,eax
+        invoke  CloseHandle,rbx
+        mov     ecx,esi
+        call    Denied
+        ret
+  .ok:
+        invoke  CloseHandle,rbx
+        ret
+  .fail:
+        invoke  GetLastError
+        mov     ecx,eax
+        call    Denied
+  .out:
+        ret
+endp
+
+proc ToggleTop
+        xor     [ontop],1
+        mov     rdx,HWND_NOTOPMOST
+        cmp     [ontop],0
+        je      @f
+        mov     rdx,HWND_TOPMOST
+    @@:
+        invoke  SetWindowPos,[hwndMain],rdx,0,0,0,0,SWP_NOMOVE+SWP_NOSIZE
+        mov     r8d,[ontop]
+        shl     r8d,3                   ; 1 -> MF_CHECKED (8). bit twiddling, the lost art
+        invoke  CheckMenuItem,[hmenu],4,r8
+        ret
 endp
 
 section '.data' data readable writeable
@@ -692,14 +1073,38 @@ section '.data' data readable writeable
   _fmtU     du '%u',0
   _fmtDec   du '%u.%u',0
   _fmtMB    du '%u.%u MB',0
-  _fmtTitle du 'tm   |   CPU %u.%u%%   |   RAM %u.%u / %u.%u GB   |   %u processes, %u threads   |   %u ms%s',0
+  _fmtTitle du 'tm   |   CPU %u.%u%%   |   RAM %u.%u / %u.%u GB   |   %u processes, %u threads   |   %u ms%s%s',0
   _paused   du '   |   PAUSED',0
+  _admin    du '   |   admin',0
   _empty    du 0
+  _mKill    du 'End process',9,'Del',0
+  _mTree    du 'End process tree',9,'Shift+Del',0
+  _mOpen    du 'Open file location',0
+  _mPri     du 'Set priority',0
+  _mTop     du 'Always on top',0
+  _mAdmin   du 'Restart as administrator',0
+  _p0       du 'High',0
+  _p1       du 'Above normal',0
+  _p2       du 'Normal',0
+  _p3       du 'Below normal',0
+  _p4       du 'Idle',0
+  _fmtKill  du 'End %s (PID %u)?',13,10,13,10,'Anything unsaved in it is gone.',0
+  _fmtTree  du 'End %s (PID %u) and every process it started?',13,10,13,10,'Anything unsaved in any of them is gone.',0
+  _msgNice  du 'That one is the kernel. Ending it would end Windows.',0
+  _msgElevate du 'Access denied. Windows wants an administrator for this one.',13,10,13,10,'Restart tm as administrator?',0
+  _msgProt  du 'Access denied, even as administrator. Windows protects that process and won',39,'t let anything touch it.',0
+  _fmtErr   du 'Windows said no. Error %u.',0
+  _fmtSelect du '/select,"%s"',0
+  _runas    du 'runas',0
+  _explorer du 'explorer.exe',0
 
   align 8
   colname   dq _c0,_c1,_c2,_c3,_c4,_c5,_c6
   colw      dd 230,64,64,96,96,64,72
   intervals dd 250,500,1000,2000,5000
+  priname   dq _p0,_p1,_p2,_p3,_p4
+  priclass  dd 80h,8000h,20h,4000h,40h
+  tokpriv   dd 1,20,0,2         ; one privilege: luid 20 is SeDebugPrivilege, 2 is "enabled"
 
   wc        WNDCLASSEX sizeof.WNDCLASSEX,0,WindowProc,0,0,0,0,0,COLOR_WINDOW+1,0,_class,0
   icc       dd 8,ICC_LISTVIEW_CLASSES
@@ -740,7 +1145,17 @@ section '.bss' readable writeable
   t_procs    dq ?
   t_ms       dq ?
   t_pause    dq ?
+  t_admin    dq ?
+  htoken     dq ?
+  hmenu      dq ?
+  hpri       dq ?
   dpi        dd ?
+  elevated   dd ?
+  busy       dd ?
+  ontop      dd ?
+  pathlen    dd ?
+  label pt
+             rb 8
   count      dd ?
   prevCount  dd ?
   align 8
@@ -752,7 +1167,12 @@ section '.bss' readable writeable
   label hdi
              rb 72
   titlebuf   rb 512
+  namebuf    rw 260
+  msgbuf     rw 1024
+  pathbuf    rw 1024
+  argbuf     rw 1100
   idx        rd MAXP
+  kmark      rb MAXP
   recsA      rb MAXP*RECSZ
   recsB      rb MAXP*RECSZ
 
@@ -762,10 +1182,21 @@ section '.idata' import data readable writeable
           user32,'USER32.DLL',\
           gdi32,'GDI32.DLL',\
           comctl32,'COMCTL32.DLL',\
+          advapi32,'ADVAPI32.DLL',\
+          shell32,'SHELL32.DLL',\
           ntdll,'NTDLL.DLL'
 
   import kernel32,\
          GetModuleHandleW,'GetModuleHandleW',\
+         GetModuleFileNameW,'GetModuleFileNameW',\
+         GetCurrentProcess,'GetCurrentProcess',\
+         GetCurrentProcessId,'GetCurrentProcessId',\
+         GetLastError,'GetLastError',\
+         CloseHandle,'CloseHandle',\
+         OpenProcess,'OpenProcess',\
+         TerminateProcess,'TerminateProcess',\
+         SetPriorityClass,'SetPriorityClass',\
+         QueryFullProcessImageNameW,'QueryFullProcessImageNameW',\
          ExitProcess,'ExitProcess',\
          VirtualAlloc,'VirtualAlloc',\
          VirtualFree,'VirtualFree',\
@@ -793,7 +1224,23 @@ section '.idata' import data readable writeable
          LoadCursorW,'LoadCursorW',\
          SystemParametersInfoW,'SystemParametersInfoW',\
          GetDpiForSystem,'GetDpiForSystem',\
+         CreatePopupMenu,'CreatePopupMenu',\
+         AppendMenuW,'AppendMenuW',\
+         TrackPopupMenu,'TrackPopupMenu',\
+         CheckMenuItem,'CheckMenuItem',\
+         GetCursorPos,'GetCursorPos',\
+         GetKeyState,'GetKeyState',\
+         SetWindowPos,'SetWindowPos',\
+         MessageBoxW,'MessageBoxW',\
+         DestroyWindow,'DestroyWindow',\
          wsprintfW,'wsprintfW'
+
+  import advapi32,\
+         OpenProcessToken,'OpenProcessToken',\
+         AdjustTokenPrivileges,'AdjustTokenPrivileges'
+
+  import shell32,\
+         ShellExecuteW,'ShellExecuteW'
 
   import gdi32,\
          CreateFontIndirectW,'CreateFontIndirectW'
