@@ -6,17 +6,23 @@
 ;
 ; build: fasm tm.asm tm.exe   (no linker, no runtime, no npm install, no nonsense)
 ;
-; this file is the front door: window, message loop. the rest lives in
-; snapshot.inc, list.inc, actions.inc and data.inc. five files. not fifty.
-; we are splitting code, not founding a microservices startup
+; this file is the front door: the dialog and its message handler. the rest
+; lives in snapshot.inc, list.inc, actions.inc and data.inc.
+;
+; house rules, because this thing is hand-packed:
+;  - rbx points at our variables (see data.inc) the whole time. nobody touches it
+;  - every call is set up by hand. the invoke macro is lovely and it's also fat
+;  - the window is a dialog template. windows hands us the font, the dpi scaling
+;    and the message loop for free, and free is our favorite price
 
-format PE64 GUI 5.0
+format PE64 GUI 5.0 at 400000h
 entry start
 
-include 'win64wx.inc'
+include 'win64a.inc'
 
 MAXP      = 4096        ; if you have more processes than this, you have bigger problems
-RECSZ     = 96          ; one process record. every field is a qword so sorting stays dumb and fast
+RECSZ     = 96          ; one process record. every field is a qword so sorting stays dumb
+SNAPSZ    = 400000h     ; 4 MB for the kernel to write into. only the pages it touches cost ram
 
 ; record layout. sort column N lives at offset 8+N*8, which is not a coincidence
 R_NAME    = 0           ; pointer into the snapshot buffer. not copied, we're not made of memory
@@ -32,272 +38,221 @@ R_CREATE  = 72          ; create time. pids get recycled, this tells them apart
 R_PPID    = 80
 R_AGE     = 88          ; refreshes since we first saw it
 
-NCOLS     = 7
-
-LVS_EX_DOUBLEBUFFER = 10000h
-HDF_SORTUP          = 400h
-HDF_SORTDOWN        = 200h
-RT_MANIFEST         = 24
-TOKEN_ADJUSTPRIV    = 20h
-LVM_GETHEADER       = 101Fh
-PROCESS_TERM        = 1
-PROCESS_SETINFO     = 200h
-PROCESS_QUERY_LIMITED = 1000h
+LVM_GETHEADER     = 101Fh
+LVM_INSERTCOLUMNA = 101Bh
+RT_MANIFEST       = 24
+PROCESS_QUERY_LIMITED_INFORMATION = 1000h
 
 section '.text' code readable executable
 
 start:
-        sub     rsp,8                   ; windows hands us a crooked stack. straighten it
+        sub     rsp,40                  ; windows hands us a crooked stack. straighten it
+        lea     rbx,[base]
+        call    [SetProcessDPIAware]
+        call    [InitCommonControls]
+        mov     byte [rbx+o_sortCol],2  ; open sorted by cpu, because that's why you opened it
+        or      dword [rbx+o_sortDir],-1
+        mov     byte [rbx+o_ivIdx],2    ; once a second. a heartbeat, not a hummingbird
+        mov     byte [rbx+o_firstRun],1
+        lea     rax,[rbx+o_recsA]
+        mov     [rbx+o_cur],rax
+        lea     rax,[rbx+o_recsB]
+        mov     [rbx+o_prev],rax
 
-        invoke  GetModuleHandleW,0
-        mov     [wc.hInstance],rax
-
-        ; ask windows for SeDebugPrivilege. it only says yes if we're elevated, which
-        ; makes it a free "are we admin" check. no manifest begging, no uac popup
-        ; on launch. if windows says no, we're a peasant and we carry on anyway
-        invoke  GetCurrentProcess
-        invoke  OpenProcessToken,rax,TOKEN_ADJUSTPRIV,htoken
+        ; ask for SeDebugPrivilege. windows only says yes if we're elevated, so
+        ; the answer doubles as our "are we admin" check. no uac nag at launch
+        mov     ecx,20
+        mov     edx,1
+        xor     r8d,r8d
+        lea     r9,[rbx+o_tmp]
+        call    [RtlAdjustPrivilege]
         test    eax,eax
-        jz      .peasant
-        invoke  AdjustTokenPrivileges,[htoken],FALSE,tokpriv,0,0,0
-        mov     ebx,eax
-        invoke  GetLastError            ; it returns "success" and then sets an error. classic
-        test    ebx,ebx
-        jz      .closetok
-        test    eax,eax
-        jnz     .closetok
-        mov     [elevated],1
-  .closetok:
-        invoke  CloseHandle,[htoken]
-  .peasant:
+        sete    [rbx+o_elevated]
 
-        invoke  InitCommonControlsEx,icc
-        invoke  VirtualAlloc,0,[snapsize],MEM_COMMIT+MEM_RESERVE,PAGE_READWRITE
-        mov     [snapbuf],rax
+        mov     ecx,400000h             ; hinstance is just where we got loaded. we know where
+        lea     rdx,[dlgtpl]
+        xor     r8d,r8d
+        lea     r9,[DlgProc]
+        and     qword [rsp+32],0
+        call    [DialogBoxIndirectParamW]
+        xor     ecx,ecx
+        call    [ExitProcess]
 
-        ; the system dpi, so this thing isn't the size of a postage stamp on a 4k screen
-        invoke  GetDpiForSystem
-        mov     [dpi],eax
-
-        ; borrow the font windows uses for message boxes. the listview default is
-        ; the bold 1993 system font and nobody deserves that
-        mov     dword [ncm],504         ; cbSize, set here so the buffer costs 0 bytes on disk
-        invoke  SystemParametersInfoW,SPI_GETNONCLIENTMETRICS,504,ncm,0
-        invoke  CreateFontIndirectW,ncm+408
-        mov     [hfont],rax
-
-        invoke  LoadIconW,0,IDI_APPLICATION
-        mov     [wc.hIcon],rax
-        mov     [wc.hIconSm],rax
-        invoke  LoadCursorW,0,IDC_ARROW
-        mov     [wc.hCursor],rax
-        invoke  RegisterClassExW,wc
-
-        mov     eax,780
-        call    scale
-        mov     r12d,eax
-        mov     eax,620
-        call    scale
-        mov     r13d,eax
-        invoke  CreateWindowExW,0,_class,_class,WS_OVERLAPPEDWINDOW+WS_VISIBLE,\
-                                CW_USEDEFAULT,CW_USEDEFAULT,r12,r13,0,0,[wc.hInstance],0
-
-  .msgloop:
-        invoke  GetMessageW,msg,0,0,0
-        test    eax,eax
-        jz      .bye
-        cmp     eax,-1
-        je      .bye
-        invoke  TranslateMessage,msg
-        invoke  DispatchMessageW,msg
-        jmp     .msgloop
-  .bye:
-        invoke  ExitProcess,[msg.wParam]
-
-; eax = pixels at 96 dpi, returns pixels at whatever dpi you paid for
-scale:
-        imul    eax,[dpi]
-        xor     edx,edx
-        mov     ecx,96
-        div     ecx
-        ret
-
-proc WindowProc uses rbx rsi rdi r12, hwnd,wmsg,wparam,lparam
-        mov     [hwnd],rcx
-        mov     [wmsg],rdx
-        mov     [wparam],r8
-        mov     [lparam],r9
-        cmp     edx,WM_CREATE
-        je      .wmcreate
-        cmp     edx,WM_SIZE
-        je      .wmsize
-        cmp     edx,WM_TIMER
-        je      .wmtimer
+; the dialog's message handler. windows calls this, so we save what it expects
+; saved and point rbx at our stuff on the way in
+DlgProc:
+        push    rbx
+        push    rsi
+        push    rdi
+        sub     rsp,64
+        lea     rbx,[base]
+        mov     [rbx+o_hdlg],rcx
+        mov     rdi,r8                  ; wparam
+        mov     rsi,r9                  ; lparam
         cmp     edx,WM_NOTIFY
-        je      .wmnotify
-        cmp     edx,WM_SETFOCUS
-        je      .wmsetfocus
+        je      .notify
+        cmp     edx,WM_TIMER
+        je      .timer
+        cmp     edx,WM_SIZE
+        je      .size
+        cmp     edx,WM_COMMAND
+        je      .command
         cmp     edx,WM_CONTEXTMENU
-        je      .wmcontext
-        cmp     edx,WM_DESTROY
-        je      .wmdestroy
-  .defwndproc:
-        invoke  DefWindowProcW,[hwnd],[wmsg],[wparam],[lparam]
-        jmp     .finish
+        je      .menu
+        cmp     edx,WM_INITDIALOG
+        jne     .false
 
-  .wmcreate:
-        mov     rax,[hwnd]
-        mov     [hwndMain],rax
-        ; owner-data listview. it stores nothing and asks us for each cell when it
-        ; actually needs to draw it. a list that doesn't hoard. imagine that
-        invoke  CreateWindowExW,0,_lvclass,0,\
-                WS_CHILD+WS_VISIBLE+LVS_REPORT+LVS_OWNERDATA+LVS_SINGLESEL+LVS_SHOWSELALWAYS,\
-                0,0,0,0,[hwnd],100,[wc.hInstance],0
-        mov     [hlv],rax
-        invoke  SendMessageW,[hlv],WM_SETFONT,[hfont],0
-        invoke  SendMessageW,[hlv],LVM_SETEXTENDEDLISTVIEWSTYLE,0,\
-                LVS_EX_FULLROWSELECT+LVS_EX_DOUBLEBUFFER+LVS_EX_HEADERDRAGDROP
-        xor     ebx,ebx
-    .addcol:
-        mov     dword [lvc],LVCF_FMT+LVCF_WIDTH+LVCF_TEXT
+        mov     edx,100
+        call    [GetDlgItem]
+        mov     [rbx+o_hlv],rax
+        mov     rcx,rax
+        call    [GetDpiForWindow]
+        mov     [rbx+o_dpi],eax
+        mov     edx,LVM_SETEXTENDEDLISTVIEWSTYLE
+        xor     r8d,r8d
+        mov     r9d,LVS_EX_FULLROWSELECT+LVS_EX_HEADERDRAGDROP+10000h  ; + double buffer
+        call    lvmsg
+        xor     esi,esi
+  .col:
+        lea     r9,[rbx+o_tmp]
+        mov     dword [r9],LVCF_FMT+LVCF_WIDTH+LVCF_TEXT
         xor     eax,eax
-        test    ebx,ebx
+        test    esi,esi
         setnz   al                      ; numbers go on the right, like civilized people agreed
-        mov     [lvc+4],eax
-        mov     eax,[colw+rbx*4]
-        call    scale
-        mov     [lvc+8],eax
-        mov     rax,[colname+rbx*8]
-        mov     [lvc+16],rax
-        invoke  SendMessageW,[hlv],LVM_INSERTCOLUMNW,rbx,lvc
-        inc     ebx
-        cmp     ebx,NCOLS
-        jb      .addcol
-
-        ; right-click menu. built once, kept forever, like menus used to be
-        invoke  CreatePopupMenu
-        mov     [hpri],rax
-        xor     ebx,ebx
-    .addpri:
-        lea     r8,[rbx+10]
-        mov     r9,[priname+rbx*8]
-        invoke  AppendMenuW,[hpri],MF_STRING,r8,r9
-        inc     ebx
-        cmp     ebx,5
-        jb      .addpri
-        invoke  CreatePopupMenu
-        mov     [hmenu],rax
-        invoke  AppendMenuW,[hmenu],MF_STRING,1,_mKill
-        invoke  AppendMenuW,[hmenu],MF_STRING,2,_mTree
-        invoke  AppendMenuW,[hmenu],MF_SEPARATOR,0,0
-        invoke  AppendMenuW,[hmenu],MF_STRING,3,_mOpen
-        invoke  AppendMenuW,[hmenu],MF_POPUP,[hpri],_mPri
-        invoke  AppendMenuW,[hmenu],MF_SEPARATOR,0,0
-        invoke  AppendMenuW,[hmenu],MF_STRING,4,_mTop
-        cmp     [elevated],0
-        jne     @f
-        invoke  AppendMenuW,[hmenu],MF_STRING,5,_mAdmin
-    @@:
+        mov     [r9+4],eax
+        movzx   eax,byte [colw+rsi]     ; widths are stored in thirds of a pixel at 96 dpi.
+        imul    eax,[rbx+o_dpi]         ; times dpi over 32 gets real pixels. one byte each
+        shr     eax,5
+        mov     [r9+8],eax
+        lea     rax,[colnames+rsi*8]
+        mov     [r9+16],rax
+        mov     edx,LVM_INSERTCOLUMNA
+        mov     r8d,esi
+        call    lvmsg
+        inc     esi
+        cmp     esi,7
+        jb      .col
         call    SetArrows
         call    Refresh
         call    Retimer
-        xor     eax,eax
-        jmp     .finish
+        jmp     .true
 
-  .wmsize:
-        mov     rax,[lparam]
-        movzx   r12d,ax
-        shr     eax,16
-        movzx   ebx,ax
-        invoke  MoveWindow,[hlv],0,0,r12,rbx,TRUE
-        ; coming back from the taskbar: refresh right now instead of showing
-        ; numbers from before you left. cpu % comes out as the average over
-        ; the whole time we were down there, which is the honest answer anyway
-        mov     eax,[iconic]
+  .size:
+        ; minimized? remember it. coming back? refresh right now, and the cpu %
+        ; comes out as the average over the whole time we were gone. honest
+        mov     eax,[rbx+o_iconic]
         xor     ecx,ecx
-        cmp     [wparam],SIZE_MINIMIZED
+        cmp     edi,SIZE_MINIMIZED
         sete    cl
-        mov     [iconic],ecx
-        test    eax,eax
-        jz      @f
-        test    ecx,ecx
-        jnz     @f
+        mov     [rbx+o_iconic],ecx
+        mov     edi,eax
+        mov     rcx,[rbx+o_hlv]
+        test    rcx,rcx                 ; the first WM_SIZE shows up before the list exists
+        jz      .false
+        xor     edx,edx
+        xor     r8d,r8d
+        xor     r9d,r9d
+        movzx   eax,si
+        mov     [rsp+32],rax
+        shr     esi,16
+        mov     [rsp+40],rsi
+        mov     qword [rsp+48],SWP_NOZORDER
+        call    [SetWindowPos]
+        test    edi,edi
+        jz      .false
+        cmp     [rbx+o_iconic],0
+        jne     .false
         call    Refresh
-    @@:
-        xor     eax,eax
-        jmp     .finish
+        jmp     .false
 
-  .wmtimer:
-        cmp     [busy],0                ; a dialog is up. don't yank the data out from under it
-        jne     @f
-        cmp     [iconic],0              ; minimized. nobody's looking, so we don't do the work.
-        jne     @f                      ; zero cpu in the background. novel concept, apparently
+  .timer:
+        ; a dialog is up, or we're minimized, or paused: nobody wants the work done
+        mov     eax,[rbx+o_busy]
+        or      eax,[rbx+o_iconic]
+        or      eax,[rbx+o_paused]
+        jnz     .false
         call    Refresh
+        jmp     .false
+
+  .command:
+        movzx   eax,di
+        cmp     eax,IDOK                ; enter. the dialog eats it before the list sees it,
+        jne     @f                      ; so this is where "open file location" lives
+        call    OpenLoc
+        jmp     .true
     @@:
-        xor     eax,eax
-        jmp     .finish
+        cmp     eax,IDCANCEL            ; esc or the X. dialogs call both of those cancel
+        jne     .false
+        mov     rcx,[rbx+o_hdlg]
+        xor     edx,edx
+        call    [EndDialog]
+        jmp     .true
 
-  .wmcontext:
-        invoke  GetCursorPos,pt
-        mov     r8d,dword [pt]
-        mov     r9d,dword [pt+4]
-        invoke  TrackPopupMenu,[hmenu],TPM_RETURNCMD+TPM_RIGHTBUTTON,r8,r9,0,[hwnd],0
-        mov     ecx,eax
-        call    DoCommand
-        xor     eax,eax
-        jmp     .finish
+  .menu:
+        mov     rcx,rsi
+        call    ContextMenu
+        jmp     .true
 
-  .wmsetfocus:
-        invoke  SetFocus,[hlv]
-        xor     eax,eax
-        jmp     .finish
-
-  .wmnotify:
-        mov     rbx,[lparam]
-        mov     eax,[rbx+16]
+  .notify:
+        mov     eax,[rsi+16]
         cmp     eax,LVN_GETDISPINFOW
         jne     @f
-        mov     rcx,rbx
         call    OnDispInfo
-        xor     eax,eax
-        jmp     .finish
-    @@:
-        cmp     eax,LVN_COLUMNCLICK
-        jne     @f
-        mov     ecx,[rbx+28]
-        call    OnColumn
-        xor     eax,eax
-        jmp     .finish
+        jmp     .false
     @@:
         cmp     eax,NM_CUSTOMDRAW
         jne     @f
-        mov     rcx,rbx
         call    OnCustomDraw
-        jmp     .finish
+        jmp     .result
     @@:
         cmp     eax,LVN_ODFINDITEMW
         jne     @f
-        mov     rcx,rbx
         call    OnFind
-        jmp     .finish
+        jmp     .result
+    @@:
+        cmp     eax,LVN_COLUMNCLICK
+        jne     @f
+        mov     ecx,[rsi+28]
+        call    OnColumn
+        jmp     .false
     @@:
         cmp     eax,LVN_KEYDOWN
-        jne     @f
-        movzx   ecx,word [rbx+24]
+        jne     .false
+        movzx   ecx,word [rsi+24]
         call    OnKey
-    @@:
-        xor     eax,eax
-        jmp     .finish
+        jmp     .false
 
-  .wmdestroy:
-        invoke  PostQuitMessage,0
+  .result:
+        ; dialogs can't just return a value like a normal window. no, the answer
+        ; goes in a special slot and we return TRUE. somebody got paid for this
+        movsxd  r8,eax
+        mov     rcx,[rbx+o_hdlg]
+        xor     edx,edx                 ; DWLP_MSGRESULT
+        call    [SetWindowLongPtrW]
+  .true:
+        mov     eax,1
+        jmp     .done
+  .false:
         xor     eax,eax
-  .finish:
+  .done:
+        add     rsp,64
+        pop     rdi
+        pop     rsi
+        pop     rbx
         ret
-endp
+
+; SendMessage to the list. edx, r8, r9 as usual, rcx filled in here
+lvmsg:
+        mov     rcx,[rbx+o_hlv]
+        jmp     [SendMessageW]
+
+; MessageBox with our name on it. rdx = text, r9d = flags
+msgbox:
+        mov     rcx,[rbx+o_hdlg]
+        lea     r8,[s_tm]
+        jmp     [MessageBoxA]
 
 include 'snapshot.inc'
 include 'list.inc'
 include 'actions.inc'
-
 include 'data.inc'
